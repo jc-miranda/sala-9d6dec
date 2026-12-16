@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nossa Sala</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: #12131a; color: #e8e8ef; display: flex; flex-direction: column; min-height: 100vh; }
+  header { padding: 12px 16px; background: #1b1d27; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0 12px 0 0; }
+  input, button { font: inherit; padding: 8px 12px; border-radius: 8px; border: 1px solid #34384a; background: #232634; color: inherit; }
+  button { cursor: pointer; background: #3d5afe; border-color: #3d5afe; }
+  button.ghost { background: transparent; border-color: #34384a; }
+  button.danger { background: #c62828; border-color: #c62828; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  #status { margin-left: auto; font-size: 13px; color: #9ea3b8; }
+  main { flex: 1; padding: 16px; display: grid; gap: 12px; grid-template-rows: auto auto 1fr; }
+  .bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .videos { display: grid; gap: 12px; grid-template-columns: 2fr 1fr; min-height: 0; }
+  .videos.single { grid-template-columns: 1fr; }
+  .box { background: #171922; border: 1px solid #262a3a; border-radius: 12px; overflow: hidden; position: relative; min-height: 180px; display: flex; align-items: center; justify-content: center; }
+  .box video { width: 100%; height: 100%; max-height: 65vh; object-fit: contain; background: #000; }
+  .box .label { position: absolute; left: 10px; top: 8px; font-size: 12px; background: #000a; padding: 2px 8px; border-radius: 6px; }
+  .box.hidden { display: none; }
+  #log { font-size: 12px; color: #8b90a5; background: #171922; border: 1px solid #262a3a; border-radius: 10px; padding: 10px 12px; min-height: 48px; white-space: pre-wrap; }
+  .hint { font-size: 12px; color: #8b90a5; }
+  @media (max-width: 760px) { .videos { grid-template-columns: 1fr; } .box video { max-height: 40vh; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>🎧 Nossa Sala</h1>
+  <input id="sala" placeholder="dupla-a82f2bad" maxlength="40" autocomplete="off" />
+  <button id="btnEntrar">Entrar</button>
+  <button id="btnCopiar" class="ghost" hidden>Copiar link do convite</button>
+  <span id="status">Digite um código e clique em Entrar</span>
+</header>
+
+<main>
+  <div class="bar">
+    <button id="btnMudo" disabled>🎙️ Mutar</button>
+    <button id="btnCompartilhar" disabled>🖥️ Compartilhar aba/tela (com som)</button>
+    <button id="btnParar" class="danger" hidden>⏹️ Parar compartilhamento</button>
+    <button id="btnSair" class="danger" disabled>Sair</button>
+  </div>
+  <div class="hint">Ao compartilhar: escolha a aba no seletor do Chrome e marque <b>“Compartilhar áudio da aba”</b> para ela ouvir o som.</div>
+
+  <div class="videos single" id="videos">
+    <div class="box hidden" id="boxRemote">
+      <span class="label">Tela/aba compartilhada (com som)</span>
+      <video id="remoteScreen" autoplay playsinline></video>
+    </div>
+    <div class="box hidden" id="boxLocal">
+      <span class="label">Prévia do que você está compartilhando</span>
+      <video id="localScreen" autoplay playsinline muted></video>
+    </div>
+    <div class="box hidden" id="boxPlaceholder">
+      <span class="hint">Ninguém compartilhando tela no momento.</span>
+    </div>
+  </div>
+
+  <div id="log"></div>
+  <audio id="remoteVoice" autoplay playsinline hidden></audio>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const statusEl = $('status'), logEl = $('log');
+  const salaEl = $('sala'), btnEntrar = $('btnEntrar'), btnCopiar = $('btnCopiar');
+  const btnMudo = $('btnMudo'), btnCompartilhar = $('btnCompartilhar'), btnParar = $('btnParar'), btnSair = $('btnSair');
+  const remoteScreen = $('remoteScreen'), localScreen = $('localScreen'), remoteVoice = $('remoteVoice');
+  const boxRemote = $('boxRemote'), boxLocal = $('boxLocal'), boxPlaceholder = $('boxPlaceholder'), videos = $('videos');
+
+  const PREFIX = 'nossasala-v1-';
+  let code = '', peer = null, isHost = false, hostId = '', guestId = null, remoteId = null;
+  let micStream = null, screenStream = null, voiceCall = null, screenCall = null, retryTimer = null;
+  let joined = false, muted = false;
+
+  function log(msg) {
+    const t = new Date().toLocaleTimeString('pt-BR');
+    logEl.textContent = (t + ' — ' + msg + '\n' + logEl.textContent).slice(0, 1200);
+  }
+  function setStatus(s) { statusEl.textContent = s; }
+  function updateVisibility() {
+    const showingRemote = !!remoteScreen.srcObject;
+    const showingLocal = !!localScreen.srcObject;
+    boxRemote.classList.toggle('hidden', !showingRemote);
+    boxLocal.classList.toggle('hidden', !showingLocal);
+    boxPlaceholder.classList.toggle('hidden', showingRemote || showingLocal);
+    videos.classList.toggle('single', !(showingRemote && showingLocal));
+  }
+  function cleanCode(s) {
+    return (s || '').toLowerCase().trim().replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
+  }
+  function loadCodeFromURL() {
+    const h = new URLSearchParams(location.hash.slice(1));
+    const c = cleanCode(h.get('sala') || '');
+    if (c) salaEl.value = c;
+  }
+  function setCodeInURL(c) {
+    history.replaceState(null, '', location.pathname + (c ? '#sala=' + c : ''));
+  }
+  function randomCode() {
+    const words = ['azul', 'verde', 'sol', 'lua', 'mar', 'cafe', 'gato', 'pato', 'nuvem', 'flor', 'doce', 'tinta'];
+    const w = () => words[Math.floor(Math.random() * words.length)];
+    return w() + '-' + w() + '-' + Math.floor(100 + Math.random() * 900);
+  }
+
+  async function getMic() {
+    if (micStream) return micStream;
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
+      return micStream;
+    } catch (e) {
+      log('Não consegui acessar o microfone: ' + e.message + '. Você ainda pode ouvir e compartilhar tela.');
+      return null;
+    }
+  }
+
+  function attachVoice(call, withOwnStream) {
+    voiceCall = call;
+    call.on('stream', (stream) => {
+      remoteVoice.srcObject = stream;
+      remoteId = call.peer;
+      if (isHost) guestId = call.peer;
+      remoteVoice.play().catch(() => {});
+      setStatus('Em chamada com ' + (isHost ? 'ela' : 'a sala') + ' 🎙️');
+      log('Voz conectada.');
+    });
+    call.on('close', () => {
+      remoteVoice.srcObject = null;
+      voiceCall = null;
+      if (joined) {
+        setStatus('Conexão de voz encerrada — tentando reconectar...');
+        if (!isHost) scheduleRetry();
+      }
+    });
+    call.on('error', (err) => {
+      log('Erro de voz: ' + (err && err.message ? err.message : err));
+      if (!isHost && !remoteVoice.srcObject) scheduleRetry();
+    });
+  }
+
+  function scheduleRetry() {
+    if (retryTimer || isHost || !joined) return;
+    retryTimer = setTimeout(() => { retryTimer = null; startVoiceAsGuest(); }, 2500);
+  }
+
+  async function startVoiceAsGuest() {
+    if (!joined || isHost) return;
+    const mic = await getMic();
+    if (!joined) return;
+    if (voiceCall) return;
+    try {
+      const call = peer.call(hostId, mic, { metadata: { type: 'voice' } });
+      if (!call) { scheduleRetry(); return; }
+      attachVoice(call, true);
+      log('Tentando conectar à sala...');
+    } catch (e) {
+      scheduleRetry();
+    }
+  }
+
+  async function handleIncoming(call) {
+    const type = call.metadata && call.metadata.type;
+    if (type === 'screen') {
+      call.answer();
+      call.on('stream', (stream) => {
+        remoteScreen.srcObject = stream;
+        remoteScreen.muted = false;
+        remoteScreen.play().catch(() => {
+          log('Clique na página para liberar o áudio da tela compartilhada.');
+        });
+        updateVisibility();
+        log('Recebendo tela/aba compartilhada com áudio.');
+      });
+      call.on('close', () => {
+        remoteScreen.srcObject = null;
+        updateVisibility();
+        log('Compartilhamento encerrado.');
+      });
+      screenCall = call;
+    } else {
+      remoteId = call.peer;
+      if (isHost) guestId = call.peer;
+      const mic = await getMic();
+      if (mic) call.answer(mic); else call.answer();
+      attachVoice(call);
+      log('Chamada recebida.');
+    }
+  }
+
+  function destroyPeer() {
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    try { if (voiceCall) voiceCall.close(); } catch (_) {}
+    try { if (screenCall) screenCall.close(); } catch (_) {}
+    try { if (peer) peer.destroy(); } catch (_) {}
+    voiceCall = screenCall = peer = null;
+  }
+
+  function stopTracks(stream) {
+    if (!stream) return;
+    stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+  }
+
+  async function stopScreenShare() {
+    stopTracks(screenStream);
+    screenStream = null;
+    localScreen.srcObject = null;
+    try { if (screenCall) screenCall.close(); } catch (_) {}
+    screenCall = null;
+    btnParar.hidden = true;
+    btnCompartilhar.disabled = false;
+    updateVisibility();
+    log('Você parou de compartilhar.');
+  }
+
+  async function startScreenShare() {
+    if (!joined) return;
+    const target = isHost ? guestId : hostId;
+    if (!target || !peer) { log('Aguarde a outra pessoa entrar na sala antes de compartilhar.'); return; }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: 30 },
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      });
+      screenStream = stream;
+      localScreen.srcObject = stream;
+      localScreen.muted = true;
+      localScreen.play().catch(() => {});
+      updateVisibility();
+      const call = peer.call(target, stream, { metadata: { type: 'screen' } });
+      screenCall = call;
+      call.on('close', () => { if (screenStream) stopScreenShare(); });
+      const vt = stream.getVideoTracks()[0];
+      if (vt) vt.onended = () => { if (screenStream) stopScreenShare(); };
+      const temAudio = stream.getAudioTracks().length > 0;
+      log(temAudio ? 'Compartilhando aba/tela COM áudio.' : 'Compartilhando aba/tela SEM áudio (marque a caixinha “Compartilhar áudio da aba” na próxima vez).');
+      btnParar.hidden = false;
+      btnCompartilhar.disabled = true;
+    } catch (e) {
+      if (e && e.name !== 'NotAllowedError') log('Não consegui compartilhar: ' + e.message);
+    }
+  }
+
+  function join() {
+    if (joined) return;
+    let c = cleanCode(salaEl.value);
+    if (c.length < 4) {
+      c = 'dupla-a82f2bad';
+      salaEl.value = c;
+    }
+    code = c;
+    setCodeInURL(code);
+    joined = true;
+    btnEntrar.disabled = true;
+    salaEl.disabled = true;
+    btnMudo.disabled = false; btnCompartilhar.disabled = false; btnSair.disabled = false;
+    btnCopiar.hidden = false;
+    hostId = PREFIX + code + '-host';
+    setStatus('Entrando...');
+    log('Sala: ' + code);
+
+    getMic().then(() => {
+      tryHost();
+    });
+  }
+
+  function tryHost() {
+    isHost = true;
+    peer = new Peer(hostId, { debug: 1 });
+    peer.on('open', () => {
+      setStatus('Sala aberta — aguardando ela entrar 🔗');
+      log('Você é o anfitrião da sala. Envie o link para ela.');
+    });
+    peer.on('call', (call) => handleIncoming(call));
+    peer.on('error', (err) => {
+      if (err && err.type === 'unavailable-id') {
+        try { peer.destroy(); } catch (_) {}
+        peer = null;
+        tryGuest();
+        return;
+      }
+      if (err && err.type === 'peer-unavailable') {
+        // host ainda não existe: se fôssemos host, vira guest? Não: host não usa call.
+        log('Sala ainda não disponível.');
+        return;
+      }
+      log('Erro: ' + (err && err.message ? err.message : err));
+    });
+    peer.on('disconnected', () => { if (joined) { try { peer.reconnect(); } catch (_) {} } });
+  }
+
+  function tryGuest() {
+    isHost = false;
+    const guestPeerId = PREFIX + code + '-g-' + Math.random().toString(36).slice(2, 10);
+    peer = new Peer(guestPeerId, { debug: 1 });
+    peer.on('open', () => {
+      setStatus('Conectando à sala de quem já entrou...');
+      startVoiceAsGuest();
+    });
+    peer.on('call', (call) => handleIncoming(call));
+    peer.on('error', (err) => {
+      if (err && err.type === 'peer-unavailable') {
+        log('A sala ainda não abriu. Tentando de novo...');
+        retryTimer = setTimeout(() => { retryTimer = null; if (joined) startVoiceAsGuest(); }, 2500);
+        return;
+      }
+      log('Erro: ' + (err && err.message ? err.message : err));
+    });
+    peer.on('disconnected', () => { if (joined) { try { peer.reconnect(); } catch (_) {} } });
+  }
+
+  function toggleMute() {
+    if (!micStream) { log('Sem microfone para mutar.'); return; }
+    muted = !muted;
+    micStream.getAudioTracks().forEach((t) => { t.enabled = !muted; });
+    btnMudo.textContent = muted ? '🔇 Desmutar' : '🎙️ Mutar';
+  }
+
+  function leave() {
+    joined = false;
+    stopScreenShare();
+    stopTracks(micStream); micStream = null;
+    destroyPeer();
+    remoteVoice.srcObject = null; remoteScreen.srcObject = null; localScreen.srcObject = null;
+    updateVisibility();
+    btnEntrar.disabled = false; salaEl.disabled = false;
+    btnMudo.disabled = true; btnCompartilhar.disabled = true; btnParar.hidden = true; btnSair.disabled = true;
+    btnCopiar.hidden = true;
+    setStatus('Você saiu.');
+    log('Chamada encerrada.');
+  }
+
+  function copyInvite() {
+    const url = location.origin + location.pathname + '#sala=' + code;
+    const done = () => { btnCopiar.textContent = 'Link copiado!'; setTimeout(() => btnCopiar.textContent = 'Copiar link do convite', 2000); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(url).then(done).catch(() => prompt('Copie o link:', url));
+    } else {
+      prompt('Copie o link:', url);
+    }
+  }
+
+  btnEntrar.addEventListener('click', join);
+  salaEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') join(); });
+  btnMudo.addEventListener('click', toggleMute);
+  btnCompartilhar.addEventListener('click', startScreenShare);
+  btnParar.addEventListener('click', stopScreenShare);
+  btnSair.addEventListener('click', leave);
+  btnCopiar.addEventListener('click', copyInvite);
+  window.addEventListener('beforeunload', () => { try { destroyPeer(); } catch (_) {} });
+
+  loadCodeFromURL();
+  updateVisibility();
+})();
+</script>
+</body>
+</html>
